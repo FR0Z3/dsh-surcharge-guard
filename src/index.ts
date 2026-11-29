@@ -97,9 +97,16 @@ async function resolveSummaryEffort(ctx: Context, rule: Rule, signal: AbortSigna
  * of it can be recognised: a backend without that contract is reported rather
  * than mounted with settings it does not understand.
  */
-async function compactWithSummaryTarget(ctx: Context, backend: CompactionService, rule: Rule, range: { start: number, end: number }, agent: unknown, signal: AbortSignal, bound: LlmService | undefined): Promise<CompactionResult> {
+async function compactWithSummaryTarget(ctx: Context, backend: CompactionService, rule: Rule, range: { start: number, end: number }, agent: unknown, signal: AbortSignal, bound: LlmService | undefined, activeRoutes: Map<string, SummaryTarget>): Promise<CompactionResult> {
   const { summaryTarget } = rule
   const route = `${summaryTarget!.provider}/${summaryTarget!.model}`
+  // The reroute listener reads the session header, which still names the
+  // PREVIOUS chat route until the next request is built. Mark this transaction
+  // while it runs so the listener cannot mistake its explicit route for an
+  // un-routed manual fold and overwrite it with the old header's rule.
+  const session = (agent as { session?: SessionLike } | null | undefined)?.session
+  const transactionKey = session === undefined ? undefined : String(session.id)
+  if (transactionKey !== undefined) activeRoutes.set(transactionKey, summaryTarget!)
   try {
     const config = backend.config
     const supportsRoute = typeof config?.summarizationProvider === 'string'
@@ -145,6 +152,8 @@ async function compactWithSummaryTarget(ctx: Context, backend: CompactionService
     // Cancellation keeps its own identity; only a summary failure is renamed.
     signal.throwIfAborted()
     throw new Error(`summary via ${route} failed: ${error instanceof Error ? error.message : String(error)}`, { cause: error })
+  } finally {
+    if (transactionKey !== undefined) activeRoutes.delete(transactionKey)
   }
 }
 
@@ -226,7 +235,7 @@ function ratioFor(calibrations: WeakMap<SessionLike, Map<string, number>>, dispa
   return ratio
 }
 
-async function enforce(ctx: Context, config: GuardConfig, event: PreStepEvent, messages: ChatMessage[], attempts: WeakMap<SessionLike, AttemptBudget>, calibrations: WeakMap<SessionLike, Map<string, number>>, dispatchRatios: Map<string, number>, generation: number | undefined): Promise<void> {
+async function enforce(ctx: Context, config: GuardConfig, event: PreStepEvent, messages: ChatMessage[], attempts: WeakMap<SessionLike, AttemptBudget>, calibrations: WeakMap<SessionLike, Map<string, number>>, dispatchRatios: Map<string, number>, activeRoutes: Map<string, SummaryTarget>, generation: number | undefined): Promise<void> {
   const { agent, signal, modelSelection, turn } = event
   const selection = modelSelection ?? agent.model?.current()
   if (selection === undefined) return
@@ -320,7 +329,7 @@ async function enforce(ctx: Context, config: GuardConfig, event: PreStepEvent, m
           const before = projected
           const result = rule!.summaryTarget === undefined
             ? await compaction.compactRegion(range.start, range.end, agent, signal)
-            : await compactWithSummaryTarget(ctx, compaction, rule!, range, agent, signal, bound)
+            : await compactWithSummaryTarget(ctx, compaction, rule!, range, agent, signal, bound, activeRoutes)
           if (signal.aborted) return
           reread()
           budget.attempts = 0
@@ -396,7 +405,7 @@ async function enforce(ctx: Context, config: GuardConfig, event: PreStepEvent, m
   try {
     result = rule.summaryTarget === undefined
       ? await compaction.compactRegion(range.start, range.end, agent, signal)
-      : await compactWithSummaryTarget(ctx, compaction, rule, range, agent, signal, bound)
+      : await compactWithSummaryTarget(ctx, compaction, rule, range, agent, signal, bound, activeRoutes)
   } catch (error) {
     if (signal.aborted) return
     // A failed summary is one spent attempt, not a reason to stop protecting
@@ -420,6 +429,79 @@ async function enforce(ctx: Context, config: GuardConfig, event: PreStepEvent, m
     warn(projected >= line ? 'still at or above the surcharge line' : 'still within the safety margin')
   }
   return enforceLine()
+}
+
+/**
+ * Point one compaction summary at the model its rule chose.
+ *
+ * Manual `/compact` and DSH's own pressure compaction summarize through the
+ * preset's Basic backend, which keeps no route of its own and so inherits the
+ * session's last request route. A rule's summary model should cover those too,
+ * and every summary passes through this one seam, so the request is rewritten
+ * here. The waterfall hands all listeners the same request object and `next()`
+ * takes no arguments, so the object has to change in place for the adapter —
+ * which resolves its provider from that object after the chain — to dispatch
+ * the new route. Basic records `options.provider`/`options.model` on the
+ * checkpoint it writes, so the durable `compaction/summary` then names the
+ * model that really ran.
+ *
+ * Only an un-routed summary is rewritten: one still aimed at the session's own
+ * route. A call already at the rule's target needs nothing unless the rule's
+ * effort is missing, and a call some other component already pointed at a
+ * different route is left alone rather than fought over.
+ *
+ * The guard's own isolated transaction is marked while it runs. Its route was
+ * chosen from the CURRENT selection, while the session header still names the
+ * previous chat route; without the marker, a manual fold for a new model could
+ * be rewritten by the old route's rule. The marker, not the header, decides
+ * that case.
+ *
+ * @param ctx - context providing the `sessions` service.
+ * @param config - normalized configuration for this event.
+ * @param options - the outgoing request, mutated in place when it is rewritten.
+ * @param warned - routes whose frozen request was already reported.
+ * @param activeRoutes - session id to the route a guard transaction is using.
+ */
+function routeCompaction(ctx: Context, config: GuardConfig, options: StreamRequest, warned: Set<string>, activeRoutes: Map<string, SummaryTarget>): void {
+  if (options.purpose !== 'compaction' || options.sessionId === undefined) return
+  // This request belongs to a guard transaction that already carries its own
+  // route; the session header may still name an older chat model.
+  if (activeRoutes.has(String(options.sessionId))) return
+  let session: SessionLike | undefined
+  try {
+    const sessions = ctx.get<SessionsService>('sessions')
+    if (sessions === undefined || typeof sessions.get !== 'function') return
+    session = sessions.get(options.sessionId)
+  } catch {
+    return
+  }
+  if (typeof session?.requestHeader !== 'function') return
+  const routed = session.requestHeader()?.config
+  if (routed === undefined || routed.provider === '' || routed.model === '') return
+  const target = ruleFor(config, routed)?.summaryTarget
+  if (target === undefined) return
+  const onRouted = options.provider === routed.provider && options.model === routed.model
+  const onTarget = options.provider === target.provider && options.model === target.model
+  if (!onRouted && !onTarget) return
+  const effort = target.reasoningEffort
+  const routeChanged = !onTarget
+  if (!routeChanged && (effort === undefined || options.reasoningEffort === effort)) return
+  if (Object.isFrozen(options)) {
+    const key = `${target.provider}\u0000${target.model}`
+    if (!warned.has(key)) {
+      warned.add(key)
+      ctx.logger.warn(`surcharge guard: the compaction request for ${target.provider}/${target.model} is frozen; `
+        + `leaving it on ${options.provider}/${options.model}`)
+    }
+    return
+  }
+  const from = `${options.provider}/${options.model}`
+  options.provider = target.provider
+  options.model = target.model
+  if (effort !== undefined) options.reasoningEffort = effort
+  if (routeChanged) {
+    ctx.logger.info(`surcharge guard: routed a compaction summary from ${from} to ${target.provider}/${target.model}`)
+  }
 }
 
 /** All fields are volatile so edits apply without restarting a running agent. */
@@ -455,6 +537,10 @@ export function apply(ctx: Context, rawConfig: any) {
   const attempts = new WeakMap()
   const calibrations = new WeakMap()
   const dispatchRatios = new Map()
+  /** Summary routes whose request could not be rewritten because it was frozen. */
+  const frozenRoutes = new Set<string>()
+  /** Route of each session's in-flight guard transaction, keyed by session id. */
+  const activeRoutes = new Map<string, SummaryTarget>()
 
   ctx.on('agent/pre-step', async (event: PreStepEvent, next: () => Promise<StepDecision>) => {
     // Let native compaction and other downstream middleware run first, then
@@ -467,7 +553,7 @@ export function apply(ctx: Context, rawConfig: any) {
     try {
       const config = normalizeConfig(rawConfig)
       if (!config.enabled || config.rules.length === 0 || config.maxAttempts === 0) return decision
-      await enforce(ctx, config, event, decision.messages, attempts, calibrations, dispatchRatios, generation)
+      await enforce(ctx, config, event, decision.messages, attempts, calibrations, dispatchRatios, activeRoutes, generation)
     } catch (error) {
       // A refused dispatch is the one failure this middleware must propagate:
       // swallowing it would send the over-line request it exists to prevent.
@@ -486,11 +572,18 @@ export function apply(ctx: Context, rawConfig: any) {
    * once the loop refreshes the system prompt or admits late context. This
    * prices the exact outgoing request instead, with the same route ratio. A
    * compaction summary is exempt: it is the recovery mechanism, and its own
-   * route may be a different, unguarded model.
+   * route may be a different, unguarded model. Before that exemption, a
+   * summary is pointed at the model its rule chose — including the manual and
+   * native folds the guard did not start.
    */
   ctx.on('llm/stream', (options: StreamRequest, next: () => unknown) => {
     const config = normalizeConfig(rawConfig)
-    if (!config.enabled || config.maxAttempts === 0 || !config.enforceLine) return next()
+    if (!config.enabled) return next()
+    // Routing is a rule setting, not part of the line policy: turning the
+    // attempt budget or the hard line off must not move summaries back onto
+    // the chat model.
+    routeCompaction(ctx, config, options, frozenRoutes, activeRoutes)
+    if (config.maxAttempts === 0 || !config.enforceLine) return next()
     if (options.purpose !== undefined || options.sessionId === undefined) return next()
     const rule = ruleFor(config, options)
     if (rule === undefined) return next()
