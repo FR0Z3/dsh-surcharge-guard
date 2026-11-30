@@ -13,6 +13,24 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   fails on Windows and every rebuild shows a diff. The trim now covers `\r` and the emitted file
   keeps the source's own line ending, so a rebuild reproduces the committed artifact on either
   platform.
+- Cooperate with `dsh-summary-router` instead of rerouting the same summary twice. The summary
+  call of a guard-started fold whose rule names a summary model now carries
+  `Symbol.for('dsh.llm/stream.explicit-route')`, which a router version that honours the mark
+  passes through, so its workspace chain can no longer replace the route the transaction
+  committed to and make `compaction/summary` name a model that never ran (a router without that
+  pass-through ignores the mark and behaves exactly as before). In the other direction the guard
+  honours `dsh-summary-router.routed` on the attempts that router dispatches, so it never
+  rewrites a chain attempt after the router chose it. A request already at the rule's target now
+  keeps the effort its own caller set; the rule only fills an empty level, which is what DETAIL
+  already described. The frozen-request warning is reported once per session and target instead
+  of once per target for the whole process.
+- Match a rerouted summary against the model the next request will use, not the header. DSH
+  compacts for a model switch before the header advances, so the header still named the model
+  being left behind and the summary followed the outgoing model's rule. The `modelSelection`
+  projection's `next` (pending selection, else the last used route) now decides which rule
+  applies, while the route the request was built on still decides whether it counts as
+  un-routed; the transcript tracker copies the same route at `compaction/start`, so the row
+  and the reroute agree. Without that projection the header is used as before.
 
 ## [0.1.0] - 2026-12-01
 

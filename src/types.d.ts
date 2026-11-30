@@ -87,7 +87,7 @@ type CompactionTrigger = GuardFoldTrigger | 'manual' | 'auto'
 /**
  * One compaction transaction, from its durable start to its end.
  *
- * A normal fold resolves the current rule from `headerRoute` when the record is
+ * A normal fold resolves the current rule from `ruleRoute` when the record is
  * written; a guard fold instead uses `guardTarget`, which stays absent when the
  * rule that started it pinned no route. `intervention` is the reroute
  * listener's verdict on the in-flight request, consumed by the next observed
@@ -98,8 +98,8 @@ interface CompactionTransaction {
   trigger: CompactionTrigger
   /** Target a guard fold chose at start; absent for every other transaction. */
   guardTarget?: SummaryTarget
-  /** Committed chat route at start, used to resolve the rule once the fold ends. */
-  headerRoute?: CompactionCallRoute
+  /** Route this transaction is for, copied at start to resolve the rule at the end. */
+  ruleRoute?: CompactionCallRoute
   calls: CompactionCall[]
   intervention?: CompactionIntervention
   summary?: { provider: string, model: string }
@@ -184,6 +184,21 @@ interface SessionLike {
 /** `sessions` service, narrowed to the lookup a compaction reroute makes. */
 interface SessionsService {
   get(id: unknown): SessionLike | undefined
+}
+
+/**
+ * `sessionProjections` service, narrowed to the one view the reroute reads.
+ * `next` is "the pending selection, else the last used route", so it equals the
+ * committed header whenever no switch is in flight.
+ */
+interface SessionProjectionsService {
+  snapshot(session: unknown, keys: readonly string[]): {
+    values?: {
+      modelSelection?: {
+        next?: { provider?: string, model?: string }
+      }
+    }
+  } | undefined
 }
 
 /** Journal event, narrowed to the kinds the guard inspects. */

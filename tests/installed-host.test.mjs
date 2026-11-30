@@ -221,6 +221,37 @@ test('installed DSH: a per-rule effort reaches the real auxiliary request only',
   }
 })
 
+test('installed DSH: a rule without an effort still binds and marks the summary route', { skip: !useInstalled }, async () => {
+  // The bound view is provided for every routed rule, not only ones with an
+  // effort: without it a co-loaded rerouter cannot tell this transaction's
+  // route from an un-routed default and may push it onto its own chain.
+  const { ctx, session, route, agent, signal, streams, resolutions, meter, user, agentEvents } = await run({ stubSummarizer: false })
+  const target = { provider: 'offline-summary', model: 'cheap' }
+  const fiber = ctx.plugin({ apply: guard.apply, Config: guard.Config, inject: guard.inject }, {
+    rules: [{ ...route, surchargeAtTokens: 1000, summaryTarget: target }], safetyMarginTokens: 100, maxAttempts: 1,
+  })
+  try {
+    await new Promise(resolve => setImmediate(resolve))
+    const admitted = [user('new step input')]
+    await agentEvents(ctx, agent).waterfall('agent/pre-step', {
+      turn: 1, step: 1, signal, modelSelection: route, messages: admitted,
+    }, async () => ({ kind: 'enter', messages: admitted }))
+    assert.deepEqual(resolutions, [], 'a rule without an effort validates nothing')
+    assert.equal(streams.length, 1)
+    assert.deepEqual([streams[0].provider, streams[0].model, streams[0].reasoningEffort],
+      [target.provider, target.model, undefined])
+    assert.equal(streams[0].purpose, 'compaction')
+    assert.equal(streams[0][Symbol.for('dsh.llm/stream.explicit-route')], true,
+      'the transaction is recognisable to another rerouter')
+    const summaryEvent = session.snapshotEvents().find(event => event.type === 'compaction/summary')
+    assert.deepEqual([summaryEvent.data.provider, summaryEvent.data.model], [target.provider, target.model])
+    assert.ok(meter.measure(session, { config: route }).totalTokens < 900)
+    assert.equal(ctx.get('compaction'), undefined, 'no root service was left behind')
+  } finally {
+    await fiber.dispose()
+  }
+})
+
 test('installed DSH: an unsupported effort skips the transaction and leaves no marker', { skip: !useInstalled }, async () => {
   const { ctx, session, route, agent, signal, streams, resolutions, meter, user, agentEvents } = await run({ stubSummarizer: false })
   const target = { provider: 'offline-summary', model: 'cheap', reasoningEffort: 'unsupported' }
