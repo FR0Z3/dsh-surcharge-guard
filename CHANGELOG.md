@@ -1,6 +1,18 @@
 # Changelog
 
-## Unreleased
+All notable changes to this plugin are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
+adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+_Nothing yet._
+
+## [0.1.0] - 2026-12-01
+
+- Add an explicit `surchargeAtTokens` value for each provider and model.
+- Configure rules under **Plugins → Surcharge guard**.
+- Use the session's compaction backend with tool-pair-safe range selection and preserve the leading system message.
 - Move each rule's summary reasoning effort above the note describing what the
   summary model covers. The two pickers now sit together, and the note reads as
   the footnote for both instead of splitting them.
@@ -104,9 +116,3 @@
 - Preserve exact numeric settings, expose retention, and support manual rule entry.
 - Distinguish catalog failures from an empty catalog and keep configured models available when a live provider is unavailable.
 - Remove the unreachable bundle-list summary, browser test exports, and unused host family helpers. The `./logic` subpath still exposes normalization and range selection.
-
-## 0.1.0
-
-- Add an explicit `surchargeAtTokens` value for each provider and model.
-- Configure rules under **Plugins → Surcharge guard**.
-- Use the session's compaction backend with tool-pair-safe range selection and preserve the leading system message.

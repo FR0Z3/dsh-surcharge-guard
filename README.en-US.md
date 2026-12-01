@@ -4,6 +4,29 @@
 
 Set a long-context surcharge threshold per provider and model in DeepSeek Harness (DSH). The guard compacts history near that threshold and refuses to dispatch a request that could be billed at the higher rate, without changing the model's context window.
 
+## Installation
+
+Requires DSH `>= 0.2.2-rc.1`; building and testing need Node.js `>= 22.19.0`.
+
+Install from npm:
+
+```sh
+dsh plugin --profile <profile> add dsh-surcharge-guard
+```
+
+Or install straight from GitHub:
+
+```sh
+dsh plugin --profile <profile> add github:GT-610/dsh-surcharge-guard
+```
+
+Or clone and install the local directory:
+
+```sh
+git clone https://github.com/GT-610/dsh-surcharge-guard
+dsh plugin --profile <profile> add /path/to/dsh-surcharge-guard
+```
+
 ## Usage
 
 After enabling the plugin, open **Plugins → Surcharge guard**:

@@ -18,9 +18,13 @@
   "bugs": "https://github.com/GT-610/dsh-surcharge-guard/issues",
   "author": "GT610 (https://github.com/GT-610)",
   "license": "MIT",
-  "private": true,
-  "type": "module",
   "icon": "./icon.svg",
+  "type": "module",
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org"
+  },
+  "packageManager": "pnpm@12.3.4",
   "engines": {
     "node": ">=22.19.0",
     "dsh": ">=0.2.2-rc.1"
@@ -37,25 +41,27 @@
     "index.js",
     "logic.js",
     "client.js",
-    "src",
     "cordis.patch.yml",
     "locale/*.json",
-    "docs",
+    "docs/DETAIL.md",
     "icon.svg"
   ],
   "scripts": {
     "build": "node scripts/build.mjs",
     "typecheck": "tsc -p tsconfig.json",
     "test": "node --test \"tests/*.test.mjs\"",
-    "check": "tsc -p tsconfig.json && node scripts/build.mjs && node --check index.js && node --check logic.js && node --check client.js && node scripts/check-locale.mjs && node --test \"tests/*.test.mjs\""
+    "check": "tsc -p tsconfig.json && node scripts/build.mjs && node --check index.js && node --check logic.js && node --check client.js && node scripts/check-locale.mjs && node --test \"tests/*.test.mjs\"",
+    "check:artifacts": "git diff --exit-code -- index.js logic.js client.js",
+    "prepublishOnly": "npm run check && npm run check:artifacts"
+  },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "^3.18.4"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-session": ">=0.2.2-rc.1",
-    "@deepseek-ai/schemastery": "^3.18.4 || >=3.18.5-alpha.1 <4.0.0"
+    "@deepseek-ai/dsh-session": ">=0.2.2-rc.1"
   },
   "devDependencies": {
     "@deepseek-ai/dsh-session": "0.2.2-rc.5",
-    "@deepseek-ai/schemastery": "3.18.4",
     "@types/react": "^18.3.32",
     "react": "18.3.1",
     "react-test-renderer": "18.3.1",
@@ -74,11 +80,6 @@
         "@deepseek-ai/dsh-client-locale",
         "@deepseek-ai/dsh-client-ui-settings"
       ]
-    },
-    "compatibility": {
-      "dshReleases": {
-        "0.2.2-rc.3": "compatible"
-      }
     }
   }
 }

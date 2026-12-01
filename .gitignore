@@ -1,6 +1,7 @@
 node_modules/
 coverage/
 *.log
+*.tgz
 .DS_Store
 
 # pnpm keeps a store inside the workspace when it cannot use the global one

@@ -4,6 +4,29 @@
 
 为 DeepSeek Harness（DSH）中的服务商和模型单独设置长上下文加价阈值。插件在接近阈值时压缩历史，并在加价线上拒绝发出可能按双倍费率计费的请求，不需要改动模型的上下文窗口。
 
+## 安装
+
+需要 DSH `>= 0.2.2-rc.1`；构建和测试需要 Node.js `>= 22.19.0`。
+
+从 npm 安装：
+
+```sh
+dsh plugin --profile <profile> add dsh-surcharge-guard
+```
+
+也可以直接从 GitHub 安装：
+
+```sh
+dsh plugin --profile <profile> add github:GT-610/dsh-surcharge-guard
+```
+
+也可以克隆后安装本地目录：
+
+```sh
+git clone https://github.com/GT-610/dsh-surcharge-guard
+dsh plugin --profile <profile> add /path/to/dsh-surcharge-guard
+```
+
 ## 使用
 
 启用插件后，打开 **插件 → 计费保护**：
