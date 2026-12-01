@@ -49,6 +49,60 @@ interface GuardConfig {
   retainRatio: number
   maxAttempts: number
   enforceLine: boolean
+  /** Append one log-only record per compaction for the transcript row. */
+  showSummaryRoute: boolean
+}
+
+/** A request route plus the effort it carried, for note attribution. */
+interface CompactionCallRoute {
+  provider: string
+  model: string
+  reasoningEffort?: string
+}
+
+/** What the reroute listener did to one summary request. */
+type CompactionRouteNote = 'routed' | 'frozen' | 'foreign'
+
+/** One compaction summary call seen at the `llm/stream` waterfall. */
+interface CompactionCall extends CompactionCallRoute {
+  /** What happened to this exact request; a retry carries its own note. */
+  note?: CompactionRouteNote
+}
+
+/** What the reroute listener did with the request it last saw. */
+interface CompactionIntervention {
+  note: CompactionRouteNote
+  /** Route the request carried when the listener saw it. */
+  before: CompactionCallRoute
+  /** Route the listener set; present only for `routed`. */
+  after?: CompactionCallRoute
+}
+
+/** Why the guard itself started a fold, when it did. */
+type GuardFoldTrigger = 'guard-soft' | 'guard-line'
+
+/** What started one compaction transaction, as far as the guard can tell. */
+type CompactionTrigger = GuardFoldTrigger | 'manual' | 'auto'
+
+/**
+ * One compaction transaction, from its durable start to its end.
+ *
+ * A normal fold resolves the current rule from `headerRoute` when the record is
+ * written; a guard fold instead uses `guardTarget`, which stays absent when the
+ * rule that started it pinned no route. `intervention` is the reroute
+ * listener's verdict on the in-flight request, consumed by the next observed
+ * call so a retry cannot inherit an earlier attempt's cause.
+ */
+interface CompactionTransaction {
+  compactionId?: string
+  trigger: CompactionTrigger
+  /** Target a guard fold chose at start; absent for every other transaction. */
+  guardTarget?: SummaryTarget
+  /** Committed chat route at start, used to resolve the rule once the fold ends. */
+  headerRoute?: CompactionCallRoute
+  calls: CompactionCall[]
+  intervention?: CompactionIntervention
+  summary?: { provider: string, model: string }
 }
 
 /** One priced surface node, as `tokenMeter.measure()` reports. */
@@ -280,6 +334,9 @@ interface ClientModule {
 /** Client context: slots and locale services, plus optional services. */
 interface ClientContext {
   effect(run: () => unknown, label?: string): unknown
+  /** Optional-service injection: the callback runs only when every name resolves. */
+  inject?(names: string[], run: (value: any) => void): unknown
+  logger?: { warn(message: string): void }
   locale: {
     register(namespace: string, dictionaries: Record<string, Record<string, string>>): unknown
     bind(namespace: string): (key: string) => string
@@ -321,6 +378,7 @@ interface ClientConfigDocument {
   safetyMarginTokens?: number
   retainRatio?: number
   maxAttempts?: number
+  showSummaryRoute?: boolean
   rules?: ClientRule[]
   [key: string]: unknown
 }
@@ -336,10 +394,10 @@ interface ClientRule {
 }
 
 /** Top-level config fields the settings page writes through `mutate`. */
-type WritableField = 'enabled' | 'enforceLine' | 'safetyMarginTokens' | 'retainRatio' | 'maxAttempts' | 'rules'
+type WritableField = 'enabled' | 'enforceLine' | 'safetyMarginTokens' | 'retainRatio' | 'maxAttempts' | 'showSummaryRoute' | 'rules'
 
 /** The value shape one writable field takes, so a write cannot mismatch its field. */
-type WritableValue<F> = F extends 'enabled' | 'enforceLine' ? boolean
+type WritableValue<F> = F extends 'enabled' | 'enforceLine' | 'showSummaryRoute' ? boolean
   : F extends 'rules' ? ClientRule[]
   : number
 
@@ -441,9 +499,36 @@ interface SummaryModelSelectProps {
   onChange: (selection: string) => void
 }
 
+/** Props for one compaction-route transcript row. */
+interface CompactionRowProps {
+  t: (key: string) => string
+  node: { data?: { [key: string]: unknown } } | undefined
+}
+
 /** Props for the whole settings panel. */
 interface PanelProps {
   t: (key: string) => string
   ctx: ClientContext
   form: { state: FormSnapshot, mutate: FormStore['mutate'] } | undefined
+}
+
+/**
+ * Optional dependencies for the Host half.
+ *
+ * `record` overrides the plugin-record writer; production omits it and resolves
+ * `appendPluginRecord` from the running Host's session package.
+ */
+interface ApplyHooks {
+  record?: (session: unknown, type: string, data: unknown) => unknown
+}
+
+/** Node globals and builtins the Host half uses without `@types/node`. */
+declare const process: { env: Record<string, string | undefined> }
+
+declare module 'node:module' {
+  export function createRequire(path: string): { resolve(id: string): string }
+}
+
+declare module 'node:url' {
+  export function pathToFileURL(path: string): { href: string }
 }

@@ -7,6 +7,17 @@ import * as guard from '../index.js'
 const install = process.env.DSH_INSTALL_DIR
 const useInstalled = Boolean(install) && (process.versions.electron !== undefined || !install.includes('.asar'))
 
+/** Poll a live condition; the record lands after a microtask and a lazy import. */
+async function waitFor(check, label, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const value = check()
+    if (value) return value
+    if (Date.now() >= deadline) throw new Error(`timed out waiting for ${label}`)
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+}
+
 /**
  * One real `agent/pre-step` waterfall over the installed packages.
  *
@@ -23,14 +34,17 @@ async function run({ maxAttempts = 1, stubSummarizer = true, anchor } = {}) {
   const require = createRequire(`${install}/package.json`)
   const load = name => import(pathToFileURL(require.resolve(`@deepseek-ai/${name}`)))
   const { Context, Service } = await load('cordis')
-  const { Session, SessionId } = await load('dsh-session')
+  const { SessionId, SessionStore } = await load('dsh-session')
   const { agentEvents } = await load('dsh-agent')
   const { createAssistantMessage, createUserMessage } = await load('dsh-llm')
   const { BasicCompactionEngine } = await load('dsh-compaction-basic')
   const { TokenMeter } = await load('dsh-token-meter')
   const ctx = new Context()
   const id = `surcharge-guard-offline-${maxAttempts}-${Math.random().toString(16).slice(2, 8)}`
-  const session = Session.create(SessionId(id))
+  // A store-owned session publishes `session/event`; a detached one does not,
+  // and the transcript-row listener depends on that publication.
+  const store = new SessionStore(ctx)
+  const session = store.create(SessionId(id))
   const route = { provider: 'offline', model: 'guarded' }
   const agent = { id: session.id, ctx, session, options: route }
   const signal = new AbortController().signal
@@ -74,9 +88,7 @@ async function run({ maxAttempts = 1, stubSummarizer = true, anchor } = {}) {
   }
   const llm = new OfflineLlm(ctx)
   assert.equal(typeof llm.stream, 'function', 'the effort override rides on a real service')
-  // The compaction reroute resolves the routed chat model through this
-  // service, exactly as the guard does when it is mounted on the host.
-  ctx.provide('sessions', { get: id => String(id) === String(session.id) ? session : undefined })
+  // The store's own `sessions` service is what the compaction reroute resolves.
   const meter = new TokenMeter(ctx)
   const Engine = stubSummarizer ? OfflineCompaction : BasicCompactionEngine
   const engine = new Engine(ctx.isolate('compaction'), { auto: false })
@@ -192,6 +204,18 @@ test('installed DSH: a per-rule effort reaches the real auxiliary request only',
     assert.equal(streams[1].reasoningEffort, undefined, 'the shared llm service was never replaced')
     assert.ok(meter.measure(session, { config: route }).totalTokens < 900)
     assert.equal(ctx.get('compaction'), undefined, 'no root service was left behind')
+    // The same observed request is what the transcript row reports.
+    const record = await waitFor(
+      () => session.snapshotEvents().find(event => event.type === 'plugin:dsh-surcharge-guard/compaction'),
+      'the guard compaction record',
+    )
+    assert.deepEqual(
+      [record.data.provider, record.data.model, record.data.reasoningEffort],
+      [target.provider, target.model, target.reasoningEffort],
+    )
+    assert.equal(record.data.trigger, 'guard-soft')
+    assert.equal(record.data.observed, true)
+    assert.equal(record.data.verdict, 'match')
   } finally {
     await fiber.dispose()
   }
@@ -362,7 +386,7 @@ test('installed DSH: a manual compaction is routed to the rule summary model', {
   // model. The real LLM waterfall must hand the adapter the rule's route.
   const anchor = { history: [], usage: { inputTokens: 20_000, outputTokens: 100, totalTokens: 20_100 } }
   const run1 = await run({ stubSummarizer: false, anchor })
-  const target = { provider: 'offline-summary', model: 'cheap' }
+  const target = { provider: 'offline-summary', model: 'cheap', reasoningEffort: 'low' }
   const fiber = run1.ctx.plugin({ apply: guard.apply, Config: guard.Config, inject: guard.inject }, {
     rules: [{ ...run1.route, surchargeAtTokens: 1_000_000, summaryTarget: target }],
     maxAttempts: 1,
@@ -373,12 +397,28 @@ test('installed DSH: a manual compaction is routed to the rule summary model', {
     assert.ok(nodes.length >= 2, 'the Harness seeded at least two surface nodes')
     await run1.engine.compactRegion(nodes[0].seq, nodes[1].seq, run1.agent, run1.signal)
     assert.equal(run1.streams.length, 1)
-    assert.deepEqual([run1.streams[0].provider, run1.streams[0].model], [target.provider, target.model])
+    assert.deepEqual(
+      [run1.streams[0].provider, run1.streams[0].model, run1.streams[0].reasoningEffort],
+      [target.provider, target.model, target.reasoningEffort],
+    )
     assert.equal(run1.streams[0].purpose, 'compaction')
     // Basic records the request route on the checkpoint, so the durable event
     // names the model that really wrote it.
     const summary = run1.session.snapshotEvents().find(event => event.type === 'compaction/summary')
     assert.deepEqual([summary.data.provider, summary.data.model], [target.provider, target.model])
+    // The same transaction leaves the transcript record; no second run needed.
+    const record = await waitFor(
+      () => run1.session.snapshotEvents().find(event => event.type === 'plugin:dsh-surcharge-guard/compaction'),
+      'the compaction record',
+    )
+    assert.deepEqual(
+      [record.data.provider, record.data.model, record.data.reasoningEffort],
+      [target.provider, target.model, target.reasoningEffort],
+    )
+    assert.equal(record.data.trigger, 'auto')
+    assert.equal(record.data.note, 'routed')
+    assert.equal(record.data.verdict, 'match')
+    assert.equal(record.data.observed, true)
   } finally {
     await fiber.dispose()
   }

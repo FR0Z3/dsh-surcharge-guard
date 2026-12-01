@@ -1,6 +1,33 @@
 # Changelog
 
 ## Unreleased
+- Tighten the compaction route row after review. Notes are now attached to the
+  observed call they describe, so a retry cannot inherit an earlier attempt's
+  `foreign`/`frozen` cause and a downstream rewrite suppresses a `routed` note;
+  a durable summary route that no observed call carried is reported as
+  unobserved instead of borrowing another route's effort. Drop the redundant
+  `manual` and unused `compactionId` payload fields, render the rule target
+  beside a mismatch so `expected` is not dead data, and resolve the rule once
+  from the header copied at `compaction/start`. The payload builder lives in
+  `logic.ts`, the test-only writer export is gone (an optional `apply` hook
+  replaces it), and the installed suite merges its duplicate record test and
+  polls for the record instead of sleeping.
+- Show what each compaction actually used. With **Show the summary route under each compaction**
+  on (the default), the guard appends one log-only `plugin:dsh-surcharge-guard/compaction` record
+  per finished compaction and the Client draws a line under its marker with the requested summary
+  model, reasoning effort, trigger, and whether they matched the rule. The route comes from the
+  durable `compaction/summary` event; the effort is observed at the end of the `llm/stream`
+  waterfall because DSH's summary event does not record one, so an unobserved call says "unknown"
+  rather than assuming the model default. Mismatches name their cause — a frozen request, a route
+  another component set, or an effort from another layer — and failed compactions report the error
+  instead of a checkpoint row. `session/event` tracking covers every trigger: guard soft folds, the
+  hard-line fallback, manual `/compact`, and DSH's own compaction. The record writer is resolved
+  from `DSH_INSTALL_DIR`, because a linked plugin's own copy of `@deepseek-ai/dsh-session` brands
+  `Session` differently and its `appendPluginRecord` rejects the Host's instance (a bare import
+  remains the fallback). The line never enters a model request; turning it off stops new records
+  and keeps old ones replayable. New config field `showSummaryRoute` (default `true`), a settings
+  toggle, tests for the host tracker and Client row, and an installed-DSH check that writes through
+  the real session package.
 - Let a rule's summary model cover every compaction, not just the guard's own folds. Manual
   `/compact` and DSH's pressure/overflow compaction run through the preset's Basic backend,
   which keeps no route of its own and therefore summarized on the chat model even when the

@@ -1,9 +1,62 @@
 /** Host-side surcharge protection: compact early, enforce the line as a hard boundary. */
 import z from '@deepseek-ai/schemastery'
 import {
-  DEFAULTS, attemptPolicy, blendRatio, calibratedPressure, estimateToolsTokens,
+  DEFAULTS, attemptPolicy, blendRatio, calibratedPressure, compactionRecord, estimateToolsTokens,
   foldFloor, normalizeConfig, observedRatio, retentionBudget, ruleFor, selectRange,
 } from './logic.js'
+
+/** Log-only record per finished compaction; the transcript row reads it. */
+const COMPACTION_RECORD = 'plugin:dsh-surcharge-guard/compaction'
+
+/**
+ * Cached `appendPluginRecord`, imported lazily.
+ *
+ * The Client transcript row reads this log-only record. Keeping the import
+ * lazy means the Host half still loads where the session package resolves
+ * differently, with that row simply missing.
+ */
+let appendRecordWriter
+
+/** Append one compaction record; a failure is reported, never fatal to the step. */
+async function appendCompactionRecord(ctx, session, data) {
+  try {
+    appendRecordWriter ??= await loadPluginRecordWriter()
+    appendRecordWriter(session, COMPACTION_RECORD, data)
+  } catch (error) {
+    ctx.logger.warn(`surcharge guard: could not record the compaction route (${error instanceof Error ? error.message : String(error)})`)
+  }
+}
+
+/**
+ * Load `appendPluginRecord` from the session package the Host itself uses.
+ *
+ * A linked plugin may resolve its own copy of `@deepseek-ai/dsh-session`, but
+ * that copy brands `Session` differently and rejects this process's session
+ * instance. Resolving from the Host installation anchor (`DSH_INSTALL_DIR`)
+ * loads the same module instance the Host already holds, so the record is
+ * accepted; a bare specifier remains the fallback when no anchor exists.
+ */
+async function loadPluginRecordWriter() {
+
+  const anchor = process.env.DSH_INSTALL_DIR
+  if (anchor !== undefined && anchor !== '') {
+    try {
+      const { createRequire } = await import('node:module')
+      const { pathToFileURL } = await import('node:url')
+      const manifest = `${anchor.replace(/[\\/]+$/, '')}/package.json`
+      const resolved = createRequire(manifest).resolve('@deepseek-ai/dsh-session')
+      const module = await import(pathToFileURL(resolved).href)
+      if (typeof module.appendPluginRecord === 'function') return module.appendPluginRecord
+    } catch {
+      // No usable installation anchor; fall back to normal resolution.
+    }
+  }
+  const module = await import('@deepseek-ai/dsh-session')
+  if (typeof module.appendPluginRecord !== 'function') {
+    throw new Error('appendPluginRecord is unavailable')
+  }
+  return module.appendPluginRecord
+}
 
 function compactionFor(ctx, agent) {
   // Web presets own an isolated backend; a standalone profile may own it at root.
@@ -75,6 +128,234 @@ async function resolveSummaryEffort(ctx, rule, signal) {
   }
   signal.throwIfAborted()
   return withSummaryEffort(llm, effort)
+}
+
+/**
+ * The committed chat route for one session, copied for later rule resolution.
+ *
+ * The header still changes with the next chat request, so the tracker keeps a
+ * value copy from the moment the compaction started.
+ */
+function headerRouteOf(session) {
+  try {
+    const routed = (session ).requestHeader?.()?.config
+    if (routed === undefined || routed.provider === '' || routed.model === '') return undefined
+    return {
+      provider: routed.provider,
+      model: routed.model,
+      ...(typeof routed.reasoningEffort === 'string' && routed.reasoningEffort !== ''
+        ? { reasoningEffort: routed.reasoningEffort }
+        : {}),
+    }
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * The route and rule target that own this session's compactions right now.
+ *
+ * Returns the committed chat route alongside the target, so the reroute
+ * listener and the transcript tracker cannot apply different rules to the
+ * same transaction by reading the header at different moments.
+ */
+function summaryTargetForSession(config, session) {
+  try {
+    const routed = (session ).requestHeader?.()?.config
+    if (routed === undefined || routed.provider === '' || routed.model === '') return undefined
+    const target = ruleFor(config, routed)?.summaryTarget
+    return target === undefined ? { routed } : { routed, target }
+  } catch {
+    return undefined
+  }
+}
+
+/** The route an outgoing request currently carries. */
+function callRouteOf(options) {
+  return {
+    provider: options.provider,
+    model: options.model,
+    ...(typeof options.reasoningEffort === 'string' && options.reasoningEffort !== ''
+      ? { reasoningEffort: options.reasoningEffort }
+      : {}),
+  }
+}
+
+/** Whether two call routes name the same provider, model, and effort. */
+function sameCallRoute(a, b) {
+  return a.provider === b.provider && a.model === b.model && a.reasoningEffort === b.reasoningEffort
+}
+
+/**
+ * Pick the call a finished compaction's route came from.
+ *
+ * A retry may issue more than one summary call; the durable event names the
+ * route that produced the checkpoint, so only a call carrying that same route
+ * can explain its effort. Falling back to a different route's call would pair
+ * one route with another's effort, so an unmatched durable route is treated as
+ * unobserved. Without a summary event (a failed attempt) the last call still
+ * names the route that was attempted.
+ */
+function pickCompactionCall(calls, summary) {
+  if (summary === undefined) return calls[calls.length - 1]
+  for (let index = calls.length - 1; index >= 0; index -= 1) {
+    const call = calls[index]
+    if (call.provider === summary.provider && call.model === summary.model) return call
+  }
+  return undefined
+}
+
+/**
+ * What the reroute listener did to the request that just passed through it.
+ *
+ * A later listener can still rewrite the route, so the note is only kept when
+ * the final request is still the one this listener produced (or left alone).
+ */
+function noteForCall(intervention, options) {
+  if (intervention === undefined) return undefined
+  const current = callRouteOf(options)
+  if (intervention.note === 'routed') {
+    return intervention.after !== undefined && sameCallRoute(current, intervention.after)
+      ? 'routed'
+      : undefined
+  }
+  return sameCallRoute(current, intervention.before) ? intervention.note : undefined
+}
+
+/** Capture the route a compaction request actually carried at the waterfall end. */
+function observeCompactionCall(transactions, options) {
+  if (options.purpose !== 'compaction' || options.sessionId === undefined) return
+  const transaction = transactions.get(String(options.sessionId))
+  if (transaction === undefined) return
+  if (typeof options.provider !== 'string' || typeof options.model !== 'string'
+    || options.provider === '' || options.model === '') return
+  const note = noteForCall(transaction.intervention, options)
+  transaction.calls.push({
+    ...callRouteOf(options),
+    ...(note === undefined ? {} : { note }),
+  })
+  // A note belongs to exactly one request; a later call cannot inherit it.
+  transaction.intervention = undefined
+}
+
+/** Hand the reroute listener's observation to the next call it sees. */
+function setIntervention(
+  transactions,
+  sessionId,
+  intervention,
+) {
+  if (sessionId === undefined) return
+  const transaction = transactions.get(String(sessionId))
+  if (transaction !== undefined) transaction.intervention = intervention
+}
+
+/**
+ * Follow one compaction transaction through the session log.
+ *
+ * `compaction/start` copies the committed chat route, so the rule resolved at
+ * the end describes the model that owned the fold, not one selected later. The durable
+ * `compaction/summary` names the model that rewrote the history; the effort is
+ * not in that event, so it comes from the request the waterfall observed. The
+ * record lands after `compaction/end`, when both facts exist and a failed
+ * attempt can report its error instead of a checkpoint row.
+ */
+function trackCompactionEvent(
+  ctx,
+  rawConfig,
+  session,
+  event,
+  transactions,
+  guardTriggers,
+  activeRoutes,
+  writeRecord,
+) {
+  if (session === undefined || event === undefined) return
+  const key = String((session ).id ?? '')
+  if (key === '') return
+
+  if (event.type === 'compaction/start') {
+    const data = event.data ?? {}
+    // A guard transaction already chose its target, and after a model switch
+    // the header still names the previous chat route, so its own choice wins.
+    const guardTarget = activeRoutes.get(key)
+    const headerRoute = headerRouteOf(session)
+    const trigger = guardTriggers.get(key)
+      ?? (data.sourceCommandId !== undefined ? 'manual' : 'auto')
+    transactions.set(key, {
+      calls: [],
+      trigger,
+      ...(typeof data.compactionId === 'string' ? { compactionId: data.compactionId } : {}),
+      ...(guardTarget === undefined ? {} : { guardTarget }),
+      ...(headerRoute === undefined ? {} : { headerRoute }),
+    })
+    return
+  }
+
+  const transaction = transactions.get(key)
+  if (transaction === undefined) return
+
+  if (event.type === 'compaction/summary') {
+    const data = event.data ?? {}
+    if (transaction.compactionId !== undefined && data.compactionId !== transaction.compactionId) return
+    if (typeof data.provider === 'string' && typeof data.model === 'string'
+      && data.provider !== '' && data.model !== '') {
+      transaction.summary = { provider: data.provider, model: data.model }
+    }
+    return
+  }
+
+  if (event.type !== 'compaction/end') return
+  transactions.delete(key)
+  if (transaction.compactionId !== undefined && typeof event.data?.compactionId === 'string'
+    && event.data.compactionId !== transaction.compactionId) return
+  // The switch is read at the end so a toggle applies to a transaction that is
+  // already running; the header route was copied at start for this resolution.
+  let config
+  try {
+    config = normalizeConfig(rawConfig)
+  } catch {
+    return
+  }
+  if (!config.showSummaryRoute) return
+  // A guard fold already chose the rule it runs under. If that rule has no
+  // target, the absence is the answer; falling back to the header would apply
+  // the previous chat model's rule to a fold started for the current one.
+  const guardFold = transaction.trigger === 'guard-soft' || transaction.trigger === 'guard-line'
+  const expected = guardFold
+    ? transaction.guardTarget
+    : transaction.headerRoute === undefined
+      ? undefined
+      : ruleFor(config, transaction.headerRoute)?.summaryTarget
+  const call = pickCompactionCall(transaction.calls, transaction.summary)
+  const provider = transaction.summary?.provider ?? call?.provider
+  const model = transaction.summary?.model ?? call?.model
+  // A transaction that failed before any summary request never names a route;
+  // there is nothing to verify, so it leaves no row.
+  if (provider === undefined || model === undefined) return
+  const observed = call !== undefined
+  const rawError = event.data?.error
+  const payload = compactionRecord({
+    provider,
+    model,
+    ...(expected === undefined ? {} : { expected }),
+    ...(call?.reasoningEffort === undefined ? {} : { reasoningEffort: call.reasoningEffort }),
+    observed,
+    trigger: transaction.trigger,
+    ...(call?.note === undefined ? {} : { note: call.note }),
+    ...(typeof rawError === 'string' && rawError.length > 0 ? { error: rawError } : {}),
+  })
+  // Appending inside this dispatch is a reentrant write; the record lands once
+  // the publication boundary closes.
+  queueMicrotask(() => {
+    void (async () => {
+      try {
+        if (writeRecord === undefined) await appendCompactionRecord(ctx, session, payload)
+        else await writeRecord(session, COMPACTION_RECORD, payload)
+      } catch (error) {
+        ctx.logger.warn(`surcharge guard: could not record the compaction route (${error instanceof Error ? error.message : String(error)})`)
+      }
+    })()
+  })
 }
 
 /**
@@ -235,7 +516,7 @@ function ratioFor(calibrations, dispatchRatios, session, selection, measurement,
   return ratio
 }
 
-async function enforce(ctx, config, event, messages, attempts, calibrations, dispatchRatios, activeRoutes, generation) {
+async function enforce(ctx, config, event, messages, attempts, calibrations, dispatchRatios, activeRoutes, guardTriggers, generation) {
   const { agent, signal, modelSelection, turn } = event
   const selection = modelSelection ?? agent.model?.current()
   if (selection === undefined) return
@@ -291,6 +572,23 @@ async function enforce(ctx, config, event, messages, attempts, calibrations, dis
   }
 
   /**
+   * Run one transaction the guard itself started.
+   *
+   * The marker is read when `compaction/start` lands, which is the only
+   * moment that event says who initiated it: the session log carries no
+   * trigger of its own for a guard fold.
+   */
+  const foldedByGuard = async (trigger, run) => {
+    const key = String(session.id)
+    guardTriggers.set(key, trigger)
+    try {
+      return await run()
+    } finally {
+      guardTriggers.delete(key)
+    }
+  }
+
+  /**
    * Hold the surcharge line as a hard boundary.
    *
    * Native compaction treats the model's context window the same way, except
@@ -327,9 +625,9 @@ async function enforce(ctx, config, event, messages, attempts, calibrations, dis
         const range = selectRange(session, measure().nodes, 0, floor)
         if (range !== undefined) {
           const before = projected
-          const result = rule.summaryTarget === undefined
-            ? await compaction.compactRegion(range.start, range.end, agent, signal)
-            : await compactWithSummaryTarget(ctx, compaction, rule, range, agent, signal, bound, activeRoutes)
+          await foldedByGuard('guard-line', () => rule.summaryTarget === undefined
+            ? compaction.compactRegion(range.start, range.end, agent, signal)
+            : compactWithSummaryTarget(ctx, compaction, rule, range, agent, signal, bound, activeRoutes))
           if (signal.aborted) return
           reread()
           budget.attempts = 0
@@ -403,9 +701,9 @@ async function enforce(ctx, config, event, messages, attempts, calibrations, dis
   budget.reported.clear()
   let result
   try {
-    result = rule.summaryTarget === undefined
-      ? await compaction.compactRegion(range.start, range.end, agent, signal)
-      : await compactWithSummaryTarget(ctx, compaction, rule, range, agent, signal, bound, activeRoutes)
+    result = await foldedByGuard('guard-soft', () => rule.summaryTarget === undefined
+      ? compaction.compactRegion(range.start, range.end, agent, signal)
+      : compactWithSummaryTarget(ctx, compaction, rule, range, agent, signal, bound, activeRoutes))
   } catch (error) {
     if (signal.aborted) return
     // A failed summary is one spent attempt, not a reason to stop protecting
@@ -461,9 +759,14 @@ async function enforce(ctx, config, event, messages, attempts, calibrations, dis
  * @param options - the outgoing request, mutated in place when it is rewritten.
  * @param warned - routes whose frozen request was already reported.
  * @param activeRoutes - session id to the route a guard transaction is using.
+ * @param transactions - open compactions, so the transcript row can name what happened.
  */
-function routeCompaction(ctx, config, options, warned, activeRoutes) {
+function routeCompaction(ctx, config, options, warned, activeRoutes, transactions) {
   if (options.purpose !== 'compaction' || options.sessionId === undefined) return
+  // A note describes one request only; a stale one from an earlier attempt
+  // must not attach itself to this call if the listener returns early.
+  const transaction = transactions.get(String(options.sessionId))
+  if (transaction !== undefined) transaction.intervention = undefined
   // This request belongs to a guard transaction that already carries its own
   // route; the session header may still name an older chat model.
   if (activeRoutes.has(String(options.sessionId))) return
@@ -476,17 +779,21 @@ function routeCompaction(ctx, config, options, warned, activeRoutes) {
     return
   }
   if (typeof session?.requestHeader !== 'function') return
-  const routed = session.requestHeader()?.config
-  if (routed === undefined || routed.provider === '' || routed.model === '') return
-  const target = ruleFor(config, routed)?.summaryTarget
-  if (target === undefined) return
+  const found = summaryTargetForSession(config, session)
+  if (found?.target === undefined) return
+  const { routed, target } = found
+  const before = callRouteOf(options)
   const onRouted = options.provider === routed.provider && options.model === routed.model
   const onTarget = options.provider === target.provider && options.model === target.model
-  if (!onRouted && !onTarget) return
+  if (!onRouted && !onTarget) {
+    setIntervention(transactions, options.sessionId, { note: 'foreign', before })
+    return
+  }
   const effort = target.reasoningEffort
   const routeChanged = !onTarget
   if (!routeChanged && (effort === undefined || options.reasoningEffort === effort)) return
   if (Object.isFrozen(options)) {
+    setIntervention(transactions, options.sessionId, { note: 'frozen', before })
     const key = `${target.provider}\u0000${target.model}`
     if (!warned.has(key)) {
       warned.add(key)
@@ -500,6 +807,7 @@ function routeCompaction(ctx, config, options, warned, activeRoutes) {
   options.model = target.model
   if (effort !== undefined) options.reasoningEffort = effort
   if (routeChanged) {
+    setIntervention(transactions, options.sessionId, { note: 'routed', before, after: callRouteOf(options) })
     ctx.logger.info(`surcharge guard: routed a compaction summary from ${from} to ${target.provider}/${target.model}`)
   }
 }
@@ -526,11 +834,13 @@ export const Config = z.object({
   maxAttempts: z.number().step(1).min(0).max(Number.MAX_SAFE_INTEGER).default(DEFAULTS.maxAttempts).volatile(),
   /** Refuse to dispatch a request priced at or above the line. */
   enforceLine: z.boolean().default(DEFAULTS.enforceLine).volatile(),
+  /** Record each compaction's requested route for the transcript row. */
+  showSummaryRoute: z.boolean().default(DEFAULTS.showSummaryRoute).volatile(),
 })
 
 export const inject = ['tokenMeter']
 
-export function apply(ctx, rawConfig) {
+export function apply(ctx, rawConfig, hooks = {}) {
   // Per-session attempt state and per-route token calibration; both are keyed
   // weakly so a finished session is collected with its guard state. The
   // dispatch-time gate has no session object, only its id.
@@ -541,6 +851,14 @@ export function apply(ctx, rawConfig) {
   const frozenRoutes = new Set()
   /** Route of each session's in-flight guard transaction, keyed by session id. */
   const activeRoutes = new Map()
+  /** Open compaction transactions, keyed by session id, for the transcript row. */
+  const compactions = new Map()
+  /** Why the guard started the fold whose `compaction/start` has not landed yet. */
+  const guardTriggers = new Map()
+
+  ctx.on('session/event', (session, event) => {
+    trackCompactionEvent(ctx, rawConfig, session, event, compactions, guardTriggers, activeRoutes, hooks.record)
+  })
 
   ctx.on('agent/pre-step', async (event, next) => {
     // Let native compaction and other downstream middleware run first, then
@@ -553,7 +871,7 @@ export function apply(ctx, rawConfig) {
     try {
       const config = normalizeConfig(rawConfig)
       if (!config.enabled || config.rules.length === 0 || config.maxAttempts === 0) return decision
-      await enforce(ctx, config, event, decision.messages, attempts, calibrations, dispatchRatios, activeRoutes, generation)
+      await enforce(ctx, config, event, decision.messages, attempts, calibrations, dispatchRatios, activeRoutes, guardTriggers, generation)
     } catch (error) {
       // A refused dispatch is the one failure this middleware must propagate:
       // swallowing it would send the over-line request it exists to prevent.
@@ -578,29 +896,44 @@ export function apply(ctx, rawConfig) {
    */
   ctx.on('llm/stream', (options, next) => {
     const config = normalizeConfig(rawConfig)
-    if (!config.enabled) return next()
-    // Routing is a rule setting, not part of the line policy: turning the
-    // attempt budget or the hard line off must not move summaries back onto
-    // the chat model.
-    routeCompaction(ctx, config, options, frozenRoutes, activeRoutes)
-    if (config.maxAttempts === 0 || !config.enforceLine) return next()
-    if (options.purpose !== undefined || options.sessionId === undefined) return next()
-    const rule = ruleFor(config, options)
-    if (rule === undefined) return next()
-    const ratio = dispatchRatios.get(`${String(options.sessionId)}\u0000${options.provider}\u0000${options.model}`)
-    const estimated = boundaryTokens(ctx.tokenMeter, options, ratio)
-    if (estimated < rule.surchargeAtTokens) return next()
-    throw new SurchargeLineError(
-      `surcharge guard (${rule.provider}/${rule.model}): the request is priced at ${estimated} prompt tokens, `
-      + `at or above the ${rule.surchargeAtTokens}-token surcharge line; blocked before dispatch`,
-    )
+    if (config.enabled) {
+      // Routing is a rule setting, not part of the line policy: turning the
+      // attempt budget or the hard line off must not move summaries back onto
+      // the chat model.
+      routeCompaction(ctx, config, options, frozenRoutes, activeRoutes, compactions)
+      if (config.maxAttempts !== 0 && config.enforceLine
+        && options.purpose === undefined && options.sessionId !== undefined) {
+        const rule = ruleFor(config, options)
+        if (rule !== undefined) {
+          const ratio = dispatchRatios.get(`${String(options.sessionId)}\u0000${options.provider}\u0000${options.model}`)
+          const estimated = boundaryTokens(ctx.tokenMeter, options, ratio)
+          // NaN is not below the line; only a finite, strictly lower estimate
+          // may pass, so a non-finite meter answer is blocked rather than sent.
+          if (!(estimated < rule.surchargeAtTokens)) {
+            throw new SurchargeLineError(
+              `surcharge guard (${rule.provider}/${rule.model}): the request is priced at ${estimated} prompt tokens, `
+              + `at or above the ${rule.surchargeAtTokens}-token surcharge line; blocked before dispatch`,
+            )
+          }
+        }
+      }
+    }
+    // Observe after the remaining listeners have run: a rewrite by another
+    // component is then the route the adapter actually receives, not the one
+    // this listener saw first.
+    const stream = next()
+    observeCompactionCall(compactions, options)
+    return stream
   }, { global: true, prepend: true })
 
   // A disposed session's ratios cannot be read again; drop them so a long-lived
   // process does not accumulate one entry per session ever opened.
   ctx.on('session/disposed', session => {
-    const prefix = `${String(session.id)}\u0000`
+    const id = String(session.id)
+    const prefix = `${id}\u0000`
     for (const key of dispatchRatios.keys()) if (key.startsWith(prefix)) dispatchRatios.delete(key)
+    compactions.delete(id)
+    guardTriggers.delete(id)
   })
 }
 

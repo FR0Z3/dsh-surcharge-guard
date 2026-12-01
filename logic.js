@@ -6,6 +6,8 @@ export const DEFAULTS = Object.freeze({
   maxAttempts: 2,
   /** Treat the surcharge line as a hard boundary: prune, force a fold, then block. */
   enforceLine: true,
+  /** Record each compaction's requested route for the transcript row. */
+  showSummaryRoute: true,
 })
 
 /** Verbatim tail kept even when the gap would allow folding deeper. */
@@ -109,6 +111,7 @@ export function normalizeConfig(raw) {
     retainRatio: ratioOf(liveValue(source.retainRatio, DEFAULTS.retainRatio), DEFAULTS.retainRatio),
     maxAttempts: nonNegativeInteger(liveValue(source.maxAttempts, DEFAULTS.maxAttempts), DEFAULTS.maxAttempts),
     enforceLine: liveValue(source.enforceLine, DEFAULTS.enforceLine) !== false,
+    showSummaryRoute: liveValue(source.showSummaryRoute, DEFAULTS.showSummaryRoute) !== false,
   }
 }
 
@@ -123,6 +126,84 @@ export function ruleFor(config, target) {
   return config.rules.find(rule => (
     rule.enabled && rule.provider === target.provider && rule.model === target.model
   ))
+}
+
+/** How one compaction's dispatched route compares with the rule that should own it. */
+
+
+/**
+ * Compare one compaction's requested route with the rule target.
+ *
+ * `observed` says whether the summary call itself was seen at the `llm/stream`
+ * waterfall. The durable `compaction/summary` event names the route Basic
+ * recorded, but carries no effort, so an unobserved call leaves the effort
+ * unknown rather than defaulted. The comparison is about the dispatched
+ * request: a route override that never reached the call is a mismatch even
+ * when the settings page still holds the target.
+ *
+ * @param options.expected - the target a guard fold preselected, or the rule target
+ *   resolved from the start-time chat route when the record is written.
+ * @param options.provider - provider recorded for the summary call.
+ * @param options.model - model recorded for the summary call.
+ * @param options.reasoningEffort - effort on the request at the waterfall end.
+ * @param options.observed - whether that request was seen at the waterfall.
+ * @returns the comparison class; `none` means no target was configured.
+ */
+export function compactionVerdict({
+  expected, provider, model, reasoningEffort, observed,
+}
+
+
+
+
+
+) {
+  if (expected === undefined) return 'none'
+  if (expected.provider !== provider || expected.model !== model) return 'route'
+  if (!observed) return 'unobserved'
+  // An absent rule effort means "the route's own default": leaving the request
+  // without one matches, while another component imposing a level does not.
+  if (expected.reasoningEffort === undefined) return reasoningEffort === undefined ? 'match' : 'extra'
+  return reasoningEffort === expected.reasoningEffort ? 'match' : 'effort'
+}
+
+/**
+ * Build the log-only record the transcript row reads.
+ *
+ * Keeping the payload shape next to {@link compactionVerdict} makes the
+ * comparison and the facts it publishes one unit; the Host only supplies the
+ * observed call and the transaction's trigger.
+ *
+ * @param options - the selected call, rule target, trigger, and failure text.
+ * @returns a JSON-serializable record with only defined fields.
+ */
+export function compactionRecord({
+  provider, model, expected, reasoningEffort, observed, trigger, note, error,
+}
+
+
+
+
+
+
+
+
+) {
+  const verdict = compactionVerdict({ expected, provider, model, reasoningEffort, observed })
+  const trimmed = typeof error === 'string' && error.length > 0
+    ? error.length > 400 ? `${error.slice(0, 400)}…` : error
+    : undefined
+  return {
+    provider,
+    model,
+    trigger,
+    verdict,
+    observed,
+    ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+    ...(expected === undefined ? {} : { expected }),
+    ...(note === undefined ? {} : { note }),
+    ...(trimmed === undefined ? {} : { error: trimmed }),
+  }
 }
 
 /**
