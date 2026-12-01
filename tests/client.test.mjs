@@ -384,6 +384,16 @@ test('says the chosen model also covers manual and native compaction', async t =
   assert.equal(plain.text().includes(en.summaryScope), false)
 })
 
+test('keeps the effort picker directly above the scope note', async t => {
+  const summaryTarget = { provider: 'p', model: 'gpt-6-luna' }
+  const ui = await mount(t, { form: formStore({ ...normal, rules: [{ ...rule, summaryTarget }] }) })
+  const text = ui.text()
+  const effortAt = text.indexOf(en.summaryEffort)
+  const scopeAt = text.indexOf(en.summaryScope)
+  assert.ok(effortAt >= 0 && scopeAt >= 0)
+  assert.ok(effortAt < scopeAt, 'the scope note follows the effort it applies to')
+})
+
 test('keeps a saved route that left the catalog visible, flagged, and replaceable', async t => {
   const summaryTarget = { provider: 'gone', model: 'retired' }
   const ui = await mount(t, {

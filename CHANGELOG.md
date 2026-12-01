@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+- Move each rule's summary reasoning effort above the note describing what the
+  summary model covers. The two pickers now sit together, and the note reads as
+  the footnote for both instead of splitting them.
 - Tighten the compaction route row after review. Notes are now attached to the
   observed call they describe, so a retry cannot inherit an earlier attempt's
   `foreign`/`frozen` cause and a downstream rewrite suppresses a `routed` note;

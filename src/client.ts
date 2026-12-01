@@ -492,7 +492,6 @@ window.__ModuleLoader__.load({
         ),
         crossProvider ? h('p', { id: `${id}-notice`, style: styles.hint },
           t('summaryProviderNotice').replace('{provider}', () => target.provider)) : null,
-        target === undefined ? null : h('p', { style: styles.hint }, t('summaryScope')),
       )
     }
 
@@ -805,6 +804,12 @@ window.__ModuleLoader__.load({
                       t, rule, rows, disabled,
                       onChange: reasoningEffort => setSummaryEffort(key, reasoningEffort),
                     }),
+                    // The scope note describes the chosen model, but it reads
+                    // as a footnote: the effort that applies to that model
+                    // stays directly under its own picker.
+                    rule.summaryTarget === undefined || rule.summaryTarget === null ? null : h('p', {
+                      style: { ...styles.hint, marginTop: '6px', maxWidth: '240px' },
+                    }, t('summaryScope')),
                   ),
                   h('td', { style: styles.td }, h(NumericInput, {
                     label: `${t('colLine')} ${rule.provider}/${rule.model}`,
