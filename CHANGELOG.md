@@ -6,7 +6,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-_Nothing yet._
+- Fix the build on a CRLF checkout. `scripts/build.mjs` right-trimmed only `[ \t]`, so with
+  `core.autocrlf=true` (the Git for Windows default) every line still ended in `\r`, the space
+  an erased `as` clause left behind survived, and `pnpm build` left `index.js`, `logic.js` and
+  `client.js` with a few bytes of whitespace that no build input explains: `pnpm check:artifacts`
+  fails on Windows and every rebuild shows a diff. The trim now covers `\r` and the emitted file
+  keeps the source's own line ending, so a rebuild reproduces the committed artifact on either
+  platform.
 
 ## [0.1.0] - 2026-12-01
 
