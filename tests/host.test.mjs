@@ -1,5 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { apply, Config } from '../index.js'
 import { normalizeConfig } from '../logic.js'
 
@@ -18,7 +19,7 @@ const user = tokens => ({ role: 'user', tokens })
 const NODE_TOKENS = 40000
 
 function fixture({ config = options, total = 900, previous, available = true, shrink = [400], error, root = false,
-  backend, isolated, llm, prices = {}, checkpoints = [], measure, pruner, events = false, recordHook } = {}) {
+  backend, isolated, llm, prices = {}, checkpoints = [], measure, pruner, projections, events = false, recordHook } = {}) {
   let hook
   let streamHook
   let eventHook
@@ -65,6 +66,8 @@ function fixture({ config = options, total = 900, previous, available = true, sh
       if (key === 'llm') return llm === undefined ? undefined : traced(llm)
       // The compaction reroute reads the routed chat model off the session.
       if (key === 'sessions') return { get: id => String(id) === String(session.id) ? session : undefined }
+      // A pending model switch is only visible through this projection.
+      if (key === 'sessionProjections') return projections
       if (root) return key === 'compaction' ? compaction : undefined
       return key === 'agentPresets' ? { serviceFor(owner, name) {
         calls.services.push({ owner, name })
@@ -701,6 +704,21 @@ test('a backend that is not Basic-like is reported instead of being replaced', a
 // ---- per-rule summary reasoning effort --------------------------------------
 
 const TRACKER = Symbol.for('cordis.tracker')
+/** The mark every guard-dispatched summary request carries; see `bindSummaryRoute`. */
+const EXPLICIT_ROUTE = Symbol.for('dsh.llm/stream.explicit-route')
+
+test('the cross-plugin marks match what the shipped host and the docs use', () => {
+  // `dsh-summary-router` reads these two keys from a different repository with
+  // no shared module, so the strings themselves are the contract. Pinning the
+  // compiled host against the documentation fails if either side renames a key,
+  // instead of restating what `Symbol.for` already guarantees.
+  const host = readFileSync(new URL('../index.js', import.meta.url), 'utf8')
+  const docs = readFileSync(new URL('../docs/DETAIL.md', import.meta.url), 'utf8')
+  for (const mark of ['dsh.llm/stream.explicit-route', 'dsh-summary-router.routed']) {
+    assert.ok(host.includes(`Symbol.for('${mark}')`), `${mark} is the key the compiled host reads`)
+    assert.ok(docs.includes(mark), `${mark} is the key the documentation names`)
+  }
+})
 
 /**
  * Mimic the framework's service hand-out.
@@ -757,7 +775,7 @@ function fakeLlm({ unsupported } = {}) {
 
 const routed = (reasoningEffort) => ({ ...summaryTarget, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) })
 
-test('a routed rule without an effort leaves the summary route alone', async () => {
+test('a routed rule without an effort still binds the route for this transaction', async () => {
   const calls = { compacts: [] }
   const { backend } = basicBackend(calls)
   const llm = fakeLlm()
@@ -767,11 +785,15 @@ test('a routed rule without an effort leaves the summary route alone', async () 
     config: { ...options, rules: [{ ...route, surchargeAtTokens: 1000, summaryTarget: routed() }] },
   })
   await probe.step()
-  assert.deepEqual(llm.calls.resolutions, [])
-  assert.deepEqual(probe.calls.provided, [], 'no llm realm is opened without an effort')
+  assert.deepEqual(llm.calls.resolutions, [], 'no effort means no validation')
+  assert.equal(probe.calls.provided.length, 1, 'the route is bound even without an effort')
   assert.equal(probe.calls.isolated.length, 1)
   assert.equal(probe.calls.compacts.length, 1, 'the isolated backend still summarizes')
   assert.equal(calls.compacts.length, 0, 'the session backend is untouched')
+  // The transaction's own request is marked, so a co-loaded rerouter leaves
+  // this route alone instead of pushing it through its chain.
+  await probe.calls.provided[0].value.stream({ ...summaryTarget }).next()
+  assert.deepEqual(llm.calls.streams, [{ ...summaryTarget, [EXPLICIT_ROUTE]: true }])
 })
 
 test('a routed rule with an effort validates it and binds it to this transaction only', async () => {
@@ -798,7 +820,7 @@ test('a routed rule with an effort validates it and binds it to this transaction
   assert.throws(() => bound.modelCatalog(), /must not read the catalog/)
   await bound.stream({ provider: summaryTarget.provider, model: summaryTarget.model }).next()
   assert.deepEqual(llm.calls.streams, [{
-    provider: summaryTarget.provider, model: summaryTarget.model, reasoningEffort: 'low',
+    provider: summaryTarget.provider, model: summaryTarget.model, reasoningEffort: 'low', [EXPLICIT_ROUTE]: true,
   }])
   // The isolated realm and its binding are always released.
   assert.equal(probe.calls.disposed.length, 1)
@@ -829,9 +851,10 @@ test('the bound view is what the backend resolves, so the effort reaches its cal
   })
   await probe.step()
   assert.equal(calls.compacts.length, 1)
-  // The call carried the effort, through the framework's re-wrapping proxy.
+  // The call carried the effort, through the framework's re-wrapping proxy,
+  // and the explicit-route mark that keeps other rerouters off it.
   assert.deepEqual(llm.calls.streams, [{
-    provider: summaryTarget.provider, model: summaryTarget.model, reasoningEffort: 'low',
+    provider: summaryTarget.provider, model: summaryTarget.model, reasoningEffort: 'low', [EXPLICIT_ROUTE]: true,
   }])
   // Hiding the tracker is what survives the re-wrap; a tracked view would be
   // resolved from the prototype and lose the override.
@@ -1020,6 +1043,40 @@ test('a disabled guard does not reroute anything', async () => {
   assert.deepEqual(request, compactionRequest())
 })
 
+test('a fold during a pending model switch uses the rule of the switch target', async () => {
+  // DSH compacts for a model switch before the header advances, so that summary
+  // request is built on the route being left behind while the model that will
+  // consume it is the pending one. The old model's rule must not pick the model.
+  const switching = { provider: 'c', model: 'next' }
+  const probe = fixture({
+    previous: { config: route },
+    projections: { snapshot: () => ({ values: { modelSelection: { next: switching } } }) },
+    config: {
+      ...options,
+      rules: [
+        { ...route, surchargeAtTokens: 1000, summaryTarget },
+        { ...switching, surchargeAtTokens: 1000, summaryTarget: { provider: 'cheap', model: 'next-luna' } },
+      ],
+    },
+  })
+  const request = compactionRequest()
+  probe.dispatch(request)
+  assert.deepEqual(request, { ...compactionRequest(), provider: 'cheap', model: 'next-luna' })
+})
+
+test('without a pending switch the header still decides which rule applies', async () => {
+  // `next` equals the last used route when nothing is in flight, so the
+  // projection must not change the ordinary answer.
+  const probe = fixture({
+    previous: { config: route },
+    projections: { snapshot: () => ({ values: { modelSelection: { next: { ...route } } } }) },
+    config: { ...options, rules: [{ ...route, surchargeAtTokens: 1000, summaryTarget }] },
+  })
+  const request = compactionRequest()
+  probe.dispatch(request)
+  assert.deepEqual(request, { ...compactionRequest(), provider: summaryTarget.provider, model: summaryTarget.model })
+})
+
 test('a summary another component already routed is not fought over', async () => {
   // A preset's own summarization route, or another plugin's choice, is an
   // explicit decision; the guard only replaces the session's un-routed default.
@@ -1030,6 +1087,34 @@ test('a summary another component already routed is not fought over', async () =
   const request = { ...compactionRequest(), provider: 'q', model: 'elsewhere' }
   probe.dispatch(request)
   assert.deepEqual(request, { ...compactionRequest(), provider: 'q', model: 'elsewhere' })
+})
+
+test('an attempt a co-loaded router dispatched is left alone', async () => {
+  // `dsh-summary-router` builds each attempt itself — including one that keeps
+  // the session route as its first try — and marks it. Rewriting that attempt
+  // would send the summary somewhere the router's own accounting never sees.
+  const probe = fixture({
+    previous: { config: route },
+    config: { ...options, rules: [{ ...route, surchargeAtTokens: 1000, summaryTarget }] },
+  })
+  const request = { ...compactionRequest(), [Symbol.for('dsh-summary-router.routed')]: true }
+  probe.dispatch(request)
+  assert.deepEqual(request, {
+    ...compactionRequest(), [Symbol.for('dsh-summary-router.routed')]: true,
+  })
+  assert.doesNotMatch(probe.calls.logs.join('\n'), /routed a compaction summary/)
+})
+
+test('a request already committed to a route keeps that route', async () => {
+  // The guard's own transaction marks every request it dispatches; a second
+  // pass over the same object must not move it.
+  const probe = fixture({
+    previous: { config: route },
+    config: { ...options, rules: [{ ...route, surchargeAtTokens: 1000, summaryTarget: routed('low') }] },
+  })
+  const request = { ...compactionRequest(), [EXPLICIT_ROUTE]: true }
+  probe.dispatch(request)
+  assert.deepEqual(request, { ...compactionRequest(), [EXPLICIT_ROUTE]: true })
 })
 
 test('a summary already at the target only gains a missing effort', async () => {
@@ -1043,6 +1128,13 @@ test('a summary already at the target only gains a missing effort', async () => 
   const request = { ...compactionRequest(), provider: summaryTarget.provider, model: summaryTarget.model }
   probe.dispatch(request)
   assert.equal(request.reasoningEffort, 'high')
+  assert.doesNotMatch(probe.calls.logs.join('\n'), /routed a compaction summary/)
+
+  // An effort another component already chose is not the rule's to overwrite:
+  // the rule only fills an empty level.
+  const chosen = { ...compactionRequest(), provider: summaryTarget.provider, model: summaryTarget.model, reasoningEffort: 'medium' }
+  probe.dispatch(chosen)
+  assert.equal(chosen.reasoningEffort, 'medium')
   assert.doesNotMatch(probe.calls.logs.join('\n'), /routed a compaction summary/)
 
   // Without an effort there is nothing left to do.
@@ -1156,6 +1248,34 @@ test('reports a frozen request as the cause of a route mismatch', async () => {
   assert.equal(data.verdict, 'route')
   assert.equal(data.note, 'frozen')
   assert.equal(data.reasoningEffort, undefined)
+})
+
+test('a record written during a pending switch names the switch target', async () => {
+  // The row and the reroute must agree: both resolve the rule from the pending
+  // selection, not from the header the summary request was built on.
+  const switching = { provider: 'c', model: 'next' }
+  const probe = fixture({
+    previous: { config: route },
+    projections: { snapshot: () => ({ values: { modelSelection: { next: switching } } }) },
+    config: {
+      ...options,
+      rules: [
+        { ...route, surchargeAtTokens: 1000, summaryTarget },
+        { ...switching, surchargeAtTokens: 1000, summaryTarget: { provider: 'cheap', model: 'next-luna' } },
+      ],
+    },
+  })
+  probe.emitEvent('compaction/start', { compactionId: 'c7', turn: 1 })
+  probe.dispatch(compactionRequest())
+  probe.emitEvent('compaction/summary', { compactionId: 'c7', provider: 'cheap', model: 'next-luna' })
+  probe.emitEvent('compaction/end', { compactionId: 'c7', turn: 1 })
+  await new Promise(resolve => setImmediate(resolve))
+
+  const { data } = probe.calls.records[0]
+  assert.equal(data.provider, 'cheap')
+  assert.equal(data.model, 'next-luna')
+  assert.deepEqual(data.expected, { provider: 'cheap', model: 'next-luna' })
+  assert.equal(data.verdict, 'match')
 })
 
 test('a failed summary keeps the attempted route and its error', async () => {

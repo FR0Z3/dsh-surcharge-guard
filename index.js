@@ -75,24 +75,43 @@ function prunerFor(ctx, agent) {
 }
 
 /**
- * Force one reasoning effort onto the auxiliary calls of an isolated backend.
+ * Marks a compaction request whose route the guard chose on purpose, so a
+ * co-loaded `dsh-summary-router` can leave it on that route instead of rerouting
+ * it through the workspace chain. The value is a plain `Symbol.for` string both
+ * plugins read; neither needs the other installed.
+ */
+const EXPLICIT_ROUTE = Symbol.for('dsh.llm/stream.explicit-route')
+
+/** The mark `dsh-summary-router` puts on the attempts it dispatches itself. */
+const ROUTED_BY_ROUTER = Symbol.for('dsh-summary-router.routed')
+
+/**
+ * Bind the auxiliary calls of an isolated backend to the route the guard chose.
  *
  * `GenerateOptions` carries the effort per call and Basic's summarizer builds
  * the request itself, so the selection rides on the `llm` service the engine
  * resolves. Basic's own config cannot carry it: its loader rejects keys it does
  * not know in `resolveConfig`, and `reasoningEffort` is not one of its summary
- * settings.
+ * settings. The route itself is already in the backend's config; this view only
+ * adds the effort and the explicit-route mark, and is supplied even when the
+ * rule names no effort so the transaction is recognisable to other rerouters.
  *
  * The service a context hands out is itself a proxy that the framework wraps
  * again for every reader. Reporting no tracker keeps this view from being
  * wrapped a second time, and forwarding every other member keeps the rest of
  * the service intact for a summarizer that reaches for it.
  */
-function withSummaryEffort(llm, reasoningEffort) {
+function bindSummaryRoute(llm, reasoningEffort) {
   return new Proxy(llm, {
     get(target, property) {
       if (property === Symbol.for('cordis.tracker')) return undefined
-      if (property === 'stream') return options => target.stream({ ...options, reasoningEffort })
+      if (property === 'stream') {
+        return (options) => target.stream({
+          ...options,
+          ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+          [EXPLICIT_ROUTE]: true,
+        })
+      }
       const value = Reflect.get(target, property, target)
       return typeof value === 'function' ? value.bind(target) : value
     },
@@ -100,74 +119,93 @@ function withSummaryEffort(llm, reasoningEffort) {
 }
 
 /**
- * Reject a summary effort the chosen route cannot serve, before any work.
+ * Reject a summary effort the chosen route cannot serve, before any work, and
+ * bind the route for the transaction.
  *
  * Runs outside the compaction transaction so a mis-set level costs one warning
  * and nothing else: no marker pair, no attempt spent, no summary request. The
  * effort the caller passes on is what the route is asked for, so a route
  * default never silently replaces it.
  *
- * @returns the bound `llm` view to provide, or `undefined` when no effort is set.
+ * @returns the bound `llm` view to provide, or `undefined` when the service is
+ *   unavailable and the rule asks for nothing the plain backend cannot carry.
  */
 async function resolveSummaryEffort(ctx, rule, signal) {
   const { summaryTarget } = rule
-  const effort = summaryTarget?.reasoningEffort
-  if (effort === undefined) return undefined
+  // A rule without a summary model folds through the preset's own backend;
+  // nothing here would be provided, so nothing needs building.
+  if (summaryTarget === undefined) return undefined
+  const effort = summaryTarget.reasoningEffort
   const llm = ctx.get('llm')
-  if (llm === undefined) throw new Error(`a summary effort needs the llm service to route "${effort}"`)
-  try {
-    await llm.resolveCallConfig({
-      provider: summaryTarget.provider,
-      model: summaryTarget.model,
-      reasoningEffort: effort,
-    }, signal)
-  } catch (error) {
-    signal.throwIfAborted()
-    const reason = error instanceof Error ? error.message : String(error)
-    throw new Error(`the summary route cannot use reasoning effort "${effort}": ${reason}`, { cause: error })
+  if (llm === undefined) {
+    if (effort === undefined) return undefined
+    throw new Error(`a summary effort needs the llm service to route "${effort}"`)
   }
-  signal.throwIfAborted()
-  return withSummaryEffort(llm, effort)
+  if (effort !== undefined) {
+    try {
+      await llm.resolveCallConfig({
+        provider: summaryTarget.provider,
+        model: summaryTarget.model,
+        reasoningEffort: effort,
+      }, signal)
+    } catch (error) {
+      signal.throwIfAborted()
+      const reason = error instanceof Error ? error.message : String(error)
+      throw new Error(`the summary route cannot use reasoning effort "${effort}": ${reason}`, { cause: error })
+    }
+    signal.throwIfAborted()
+  }
+  return bindSummaryRoute(llm, effort)
 }
 
 /**
- * The committed chat route for one session, copied for later rule resolution.
+ * The committed header route and the pending-aware route for one session.
  *
- * The header still changes with the next chat request, so the tracker keeps a
- * value copy from the moment the compaction started.
+ * `header` is the route a summary request is built on; `selected` is the route
+ * the next chat request will use. They differ only during a model switch, where
+ * the header still names the model being left behind. Resolving both from one
+ * read keeps the reroute listener and the transcript row on the same rule.
  */
-function headerRouteOf(session) {
+function sessionRoutes(ctx, session) {
   try {
-    const routed = (session ).requestHeader?.()?.config
-    if (routed === undefined || routed.provider === '' || routed.model === '') return undefined
-    return {
-      provider: routed.provider,
-      model: routed.model,
-      ...(typeof routed.reasoningEffort === 'string' && routed.reasoningEffort !== ''
-        ? { reasoningEffort: routed.reasoningEffort }
-        : {}),
-    }
+    const header = (session ).requestHeader?.()?.config
+    const selected = selectedRoute(ctx, session , header)
+    if (selected === undefined || selected.provider === '' || selected.model === '') return undefined
+    const routed = header !== undefined && header.provider !== '' && header.model !== ''
+      ? { provider: header.provider, model: header.model }
+      : undefined
+    return { header: routed, selected }
   } catch {
     return undefined
   }
+}
+
+/**
+ * The route that owns this session's compactions right now, copied for later
+ * rule resolution.
+ *
+ * The tracker keeps this value from the moment the compaction started, so the
+ * reroute listener and the transcript row cannot resolve different rules for
+ * one transaction.
+ */
+function selectedRouteOf(ctx, session) {
+  const routes = sessionRoutes(ctx, session)
+  return routes === undefined ? undefined : { provider: routes.selected.provider, model: routes.selected.model }
 }
 
 /**
  * The route and rule target that own this session's compactions right now.
  *
- * Returns the committed chat route alongside the target, so the reroute
- * listener and the transcript tracker cannot apply different rules to the
- * same transaction by reading the header at different moments.
+ * `routed` is the route the summary request was built on, which decides whether
+ * it counts as un-routed; the rule itself comes from the route the next request
+ * will use, so a model switch is not governed by the model being left behind.
  */
-function summaryTargetForSession(config, session) {
-  try {
-    const routed = (session ).requestHeader?.()?.config
-    if (routed === undefined || routed.provider === '' || routed.model === '') return undefined
-    const target = ruleFor(config, routed)?.summaryTarget
-    return target === undefined ? { routed } : { routed, target }
-  } catch {
-    return undefined
-  }
+function summaryTargetForSession(ctx, config, session) {
+  const routes = sessionRoutes(ctx, session)
+  if (routes === undefined) return undefined
+  const routed = routes.header ?? routes.selected
+  const target = ruleFor(config, routes.selected)?.summaryTarget
+  return target === undefined ? { routed } : { routed, target }
 }
 
 /** The route an outgoing request currently carries. */
@@ -277,8 +315,10 @@ function trackCompactionEvent(
     const data = event.data ?? {}
     // A guard transaction already chose its target, and after a model switch
     // the header still names the previous chat route, so its own choice wins.
+    // Otherwise the rule is resolved from the route this transaction is for,
+    // copied now because the header may advance before the row is written.
     const guardTarget = activeRoutes.get(key)
-    const headerRoute = headerRouteOf(session)
+    const ruleRoute = selectedRouteOf(ctx, session)
     const trigger = guardTriggers.get(key)
       ?? (data.sourceCommandId !== undefined ? 'manual' : 'auto')
     transactions.set(key, {
@@ -286,7 +326,7 @@ function trackCompactionEvent(
       trigger,
       ...(typeof data.compactionId === 'string' ? { compactionId: data.compactionId } : {}),
       ...(guardTarget === undefined ? {} : { guardTarget }),
-      ...(headerRoute === undefined ? {} : { headerRoute }),
+      ...(ruleRoute === undefined ? {} : { ruleRoute }),
     })
     return
   }
@@ -323,9 +363,9 @@ function trackCompactionEvent(
   const guardFold = transaction.trigger === 'guard-soft' || transaction.trigger === 'guard-line'
   const expected = guardFold
     ? transaction.guardTarget
-    : transaction.headerRoute === undefined
+    : transaction.ruleRoute === undefined
       ? undefined
-      : ruleFor(config, transaction.headerRoute)?.summaryTarget
+      : ruleFor(config, transaction.ruleRoute)?.summaryTarget
   const call = pickCompactionCall(transaction.calls, transaction.summary)
   const provider = transaction.summary?.provider ?? call?.provider
   const model = transaction.summary?.model ?? call?.model
@@ -730,6 +770,30 @@ async function enforce(ctx, config, event, messages, attempts, calibrations, dis
 }
 
 /**
+ * The route the session's NEXT request will use.
+ *
+ * The header only advances when a request is built, so during a model switch it
+ * still names the previous model — and DSH's own switch compaction summarizes
+ * exactly in that window. The `modelSelection` projection exposes `next`
+ * (pending, else the last used route), which is the route the rule has to be
+ * matched against. It falls back to the header when the service or the
+ * projection is unavailable; with nothing pending the two are the same value.
+ */
+function selectedRoute(ctx, session, header) {
+  try {
+    const projections = ctx.get('sessionProjections')
+    if (projections !== undefined && typeof projections.snapshot === 'function') {
+      const next = projections.snapshot(session, ['modelSelection'])?.values?.modelSelection?.next
+      if (typeof next?.provider === 'string' && next.provider !== ''
+        && typeof next.model === 'string' && next.model !== '') {
+        return { provider: next.provider, model: next.model }
+      }
+    }
+  } catch { /* the header is still a usable answer */ }
+  return header === undefined ? undefined : { provider: header.provider, model: header.model }
+}
+
+/**
  * Point one compaction summary at the model its rule chose.
  *
  * Manual `/compact` and DSH's own pressure compaction summarize through the
@@ -743,16 +807,27 @@ async function enforce(ctx, config, event, messages, attempts, calibrations, dis
  * checkpoint it writes, so the durable `compaction/summary` then names the
  * model that really ran.
  *
- * Only an un-routed summary is rewritten: one still aimed at the session's own
- * route. A call already at the rule's target needs nothing unless the rule's
- * effort is missing, and a call some other component already pointed at a
- * different route is left alone rather than fought over.
+ * The rule is matched against the model the NEXT request will use — the
+ * `modelSelection` projection's `next`, pending switch included — because DSH
+ * compacts for a model switch before the header advances, and the header would
+ * still name the model being left behind. Which requests count as un-routed is
+ * still decided by the route they were built on, so a summary built on the old
+ * route is rewritten to the new model's summary target.
  *
- * The guard's own isolated transaction is marked while it runs. Its route was
- * chosen from the CURRENT selection, while the session header still names the
- * previous chat route; without the marker, a manual fold for a new model could
- * be rewritten by the old route's rule. The marker, not the header, decides
- * that case.
+ * Only an un-routed summary is rewritten: one still aimed at the session's own
+ * route. A call already at the rule's target keeps the effort its own caller
+ * chose, and the rule only fills an empty one; a call some other component
+ * already pointed at a different route — or marked as explicitly routed — is
+ * left alone rather than fought over.
+ *
+ * The guard's own isolated transaction is marked while it runs, and every
+ * request it dispatches carries {@link EXPLICIT_ROUTE}. Its route was chosen
+ * from the CURRENT selection, while the session header still names the previous
+ * chat route; without the marker, a manual fold for a new model could be
+ * rewritten by the old route's rule, and a co-loaded router could reroute the
+ * transaction through its workspace chain and leave `compaction/summary`
+ * naming a model that never ran. The marker, not the header, decides those
+ * cases.
  *
  * @param ctx - context providing the `sessions` service.
  * @param config - normalized configuration for this event.
@@ -767,6 +842,10 @@ function routeCompaction(ctx, config, options, warned, activeRoutes, transaction
   // must not attach itself to this call if the listener returns early.
   const transaction = transactions.get(String(options.sessionId))
   if (transaction !== undefined) transaction.intervention = undefined
+  // Another rerouter already owns this request: `dsh-summary-router` marks the
+  // attempts it dispatches, and any layer can mark a route it chose on purpose.
+  // Fighting those would send the summary somewhere the caller never sees.
+  if ((options )[ROUTED_BY_ROUTER] === true || (options )[EXPLICIT_ROUTE] === true) return
   // This request belongs to a guard transaction that already carries its own
   // route; the session header may still name an older chat model.
   if (activeRoutes.has(String(options.sessionId))) return
@@ -779,10 +858,13 @@ function routeCompaction(ctx, config, options, warned, activeRoutes, transaction
     return
   }
   if (typeof session?.requestHeader !== 'function') return
-  const found = summaryTargetForSession(config, session)
+  const found = summaryTargetForSession(ctx, config, session)
   if (found?.target === undefined) return
   const { routed, target } = found
   const before = callRouteOf(options)
+  // `routed` is the route this request was built on, not the rule's route: a
+  // pending model switch keeps the request on the old route while the new
+  // model's rule decides where it goes.
   const onRouted = options.provider === routed.provider && options.model === routed.model
   const onTarget = options.provider === target.provider && options.model === target.model
   if (!onRouted && !onTarget) {
@@ -791,10 +873,15 @@ function routeCompaction(ctx, config, options, warned, activeRoutes, transaction
   }
   const effort = target.reasoningEffort
   const routeChanged = !onTarget
-  if (!routeChanged && (effort === undefined || options.reasoningEffort === effort)) return
+  // A request already aimed at the target keeps whatever effort its own caller
+  // chose; the rule only fills an empty one. Overwriting it would contradict
+  // the documented contract and silently overrule another component's plan.
+  if (!routeChanged && (effort === undefined || options.reasoningEffort !== undefined)) return
   if (Object.isFrozen(options)) {
     setIntervention(transactions, options.sessionId, { note: 'frozen', before })
-    const key = `${target.provider}\u0000${target.model}`
+    // One warning per session and target: a frozen request in a second session
+    // is a second thing the operator needs to see.
+    const key = `${String(options.sessionId)}\u0000${target.provider}\u0000${target.model}`
     if (!warned.has(key)) {
       warned.add(key)
       ctx.logger.warn(`surcharge guard: the compaction request for ${target.provider}/${target.model} is frozen; `
@@ -926,12 +1013,13 @@ export function apply(ctx, rawConfig, hooks = {}) {
     return stream
   }, { global: true, prepend: true })
 
-  // A disposed session's ratios cannot be read again; drop them so a long-lived
-  // process does not accumulate one entry per session ever opened.
+  // A disposed session's ratios and warnings cannot be read again; drop them so
+  // a long-lived process does not accumulate one entry per session ever opened.
   ctx.on('session/disposed', session => {
     const id = String(session.id)
     const prefix = `${id}\u0000`
     for (const key of dispatchRatios.keys()) if (key.startsWith(prefix)) dispatchRatios.delete(key)
+    for (const key of frozenRoutes.keys()) if (key.startsWith(prefix)) frozenRoutes.delete(key)
     compactions.delete(id)
     guardTriggers.delete(id)
   })
